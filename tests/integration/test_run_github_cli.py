@@ -192,6 +192,145 @@ def test_a_workflow_run_is_in_the_bundle(run: Run, github: GitHub, tmp_path: Pat
     assert (record["status"], record["subject_ref"]) == ("passed", "1001")
 
 
+# --- the pull request of the release commit -------------------------------------
+
+_OF_COMMIT = f"{_REPO}/commits/{_MERGE}/pulls"
+
+
+def _listed(
+    number: int,
+    into: str = "acme/payments-api",
+    merged: bool = True,
+    merge: str = _MERGE,
+    head: str = _HEAD,
+) -> dict[str, Any]:
+    """A pull request in the list that GitHub gives for a commit."""
+    return {
+        "number": number,
+        "merged_at": "2026-04-10T13:00:00Z" if merged else None,
+        "merge_commit_sha": merge,
+        "base": {"repo": {"full_name": into}},
+        "head": {"sha": head},
+    }
+
+
+@pytest.mark.integration
+def test_auto_reads_the_pull_request_that_was_merged_as_the_commit(
+    run: Run, github: GitHub, tmp_path: Path
+) -> None:
+    """And none of the others that GitHub lists for the commit."""
+    github[_OF_COMMIT] = httpx.Response(
+        200,
+        json=[
+            _listed(7, merged=False),
+            _listed(8, merge="d" * 40),
+            _listed(955, into="upstream/payments-api"),
+        ],
+        headers={"Link": f'<https://api.github.com{_OF_COMMIT}/2>; rel="next"'},
+    )
+    github[f"{_OF_COMMIT}/2"] = httpx.Response(200, json=[_listed(200, into="Acme/Payments-API")])
+    code, _, err = run("--pull-request", "auto")
+    assert code == 0, err
+    (review,) = _records(tmp_path, "code_review")
+    assert (review["status"], review["subject_ref"]) == ("passed", "PR-200")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("commit", [_MERGE, _MERGE[:7]])
+def test_auto_finds_a_pull_request_by_its_last_commit(
+    run: Run, github: GitHub, tmp_path: Path, commit: str
+) -> None:
+    """The tag of a release pull request is often on that commit and not on the merge."""
+    listed = _listed(200, merge="d" * 40, head=_MERGE)
+    github[f"{_REPO}/commits/{commit}/pulls"] = httpx.Response(200, json=[listed])
+    run("--pull-request", "auto", "--commit-sha", commit)
+    (review,) = _records(tmp_path, "code_review")
+    assert review["subject_ref"] == "PR-200"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("listed", "warning"),
+    [
+        ([], "read: no merged pull request of acme/payments-api has"),
+        ([_listed(200, merged=False)], "read: no merged pull request of acme/payments-api has"),
+        (
+            [_listed(200, into="upstream/payments-api")],
+            "read: no merged pull request of acme/payments-api has",
+        ),
+        ([_listed(200, merge="d" * 40)], "read: no merged pull request of acme/payments-api has"),
+        ([_listed(7), _listed(200, merge="d" * 40, head=_MERGE)], "the one to read: #7, #200."),
+    ],
+    ids=["none", "open", "of-the-parent", "an-earlier-commit", "two"],
+)
+def test_auto_does_not_guess(
+    run: Run,
+    github: GitHub,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    listed: list[dict[str, Any]],
+    warning: str,
+) -> None:
+    github[_OF_COMMIT] = httpx.Response(200, json=listed)
+    assert run("--pull-request", "auto")[0] == 2
+    assert _records(tmp_path, "code_review") == []
+    assert warning in caplog.text
+    assert _MERGE in caplog.text
+    assert ("run this again" in caplog.text) == ("#" not in warning)
+
+
+@pytest.mark.integration
+def test_after_a_direct_push_an_attestation_gives_the_review(
+    run: Run, github: GitHub, tmp_path: Path, sample_release_root: Path
+) -> None:
+    github[_OF_COMMIT] = httpx.Response(200, json=[])
+    review = tmp_path / "review" / "code_review.yaml"
+    review.parent.mkdir()
+    review.write_bytes((sample_release_root / "attestations" / review.name).read_bytes())
+    code, _, err = run("--pull-request", "auto", "--attestations-dir", str(review.parent))
+    assert code == 0, err
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (
+            httpx.Response(422, json={"message": f"No commit found for SHA: {_MERGE}"}),
+            "422 Unprocessable Entity: No commit found for SHA",
+        ),
+        (httpx.Response(404, json={"message": "Not Found"}), "404 Not Found: check that it exists"),
+    ],
+)
+def test_a_commit_that_github_does_not_know_ends_the_run(
+    run: Run, github: GitHub, tmp_path: Path, answer: Answer, reason: str
+) -> None:
+    github[_OF_COMMIT] = answer
+    code, _, err = run("--pull-request", "auto")
+    assert code == 3
+    assert not (tmp_path / "out").exists()
+    assert f"the pull requests of commit {_MERGE} of acme/payments-api could not be read: " in err
+    assert reason in err
+
+
+@pytest.mark.integration
+def test_the_number_zero_is_a_number(run: Run, github: GitHub) -> None:
+    code, _, err = run("--pull-request", "0")
+    assert code == 3
+    assert "pull request 0 of acme/payments-api could not be read" in err
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("value", ["latest", "AUTO", "2.5", ""])
+def test_a_pull_request_is_a_number_or_auto(
+    run: Run, github: GitHub, tmp_path: Path, value: str
+) -> None:
+    code, _, err = run("--pull-request", value)
+    assert code == 3
+    assert not (tmp_path / "out").exists()
+    assert f"--pull-request must be a number or 'auto'; got '{value}'." in err
+
+
 # --- a request that fails -------------------------------------------------------
 
 _LIMIT = {"x-ratelimit-remaining": "0"}
@@ -201,7 +340,7 @@ _LIMIT = {"x-ratelimit-remaining": "0"}
 @pytest.mark.parametrize(
     ("answer", "reason"),
     [
-        (httpx.Response(404, json={"message": "Not Found"}), "404 Not Found: check the number"),
+        (httpx.Response(404, json={"message": "Not Found"}), "404 Not Found: check that it exists"),
         (httpx.Response(401, json={"message": "Bad credentials"}), "GITHUB_TOKEN is not accepted"),
         (httpx.Response(301, json={"message": "Moved Permanently"}), "was renamed or moved"),
         (

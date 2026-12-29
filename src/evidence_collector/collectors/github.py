@@ -32,6 +32,7 @@ from evidence_collector.domain.models import NormalizedEvidence, ReleaseContext
 from evidence_collector.normalizers import (
     normalize_pr_metadata,
     normalize_workflow_run,
+    release_commit_match,
 )
 
 logger = logging.getLogger(__name__)
@@ -128,6 +129,46 @@ class GitHubCollector:
         except ValueError as exc:
             raise CodeHostError(f"{wanted}: the answer is not JSON") from exc
 
+    def find_merged_pull_request(self) -> int | None:
+        """Return the number of the one pull request that was merged as the release commit.
+
+        None, with a warning, when there is none or more than one. GitHub lists every pull
+        request that has the commit, and these do not count: an open one, because anyone can
+        make it; one of another repository, which is how a fork gets those of its parent; and
+        one that has the commit further back, because the approval is for its last commit.
+        """
+        repository, commit = self._config.repository, self._release.commit_sha
+        with self._reading(f"the pull requests of commit {commit}"):
+            pulls = get_all_pages(self._client, f"/repos/{repository}/commits/{commit}/pulls")
+        merged = [
+            int(pull["number"])
+            for pull in pulls
+            if pull["merged_at"]
+            and pull["base"]["repo"]["full_name"].lower() == repository.lower()
+            and release_commit_match(self._release, pull["merge_commit_sha"], pull["head"]["sha"])
+        ]
+        if len(merged) == 1:
+            return merged[0]
+        if merged:
+            found = "more than one"
+            numbers = ", ".join(f"#{number}" for number in merged)
+            advice = f"Give the number of the one to read: {numbers}."
+        else:
+            found = "no"
+            advice = (
+                "If one was merged a moment ago, run this again. Otherwise give its number, "
+                "or record the review in an attestation."
+            )
+        logger.warning(
+            "No code review was read: %s merged pull request of %s has commit %s as its merge "
+            "commit or its last commit. %s",
+            found,
+            repository,
+            commit,
+            advice,
+        )
+        return None
+
     def collect_pull_request(self, pull_number: int) -> NormalizedEvidence:
         owner_repo = self._config.repository
         with self._reading(f"pull request {pull_number}"):
@@ -216,7 +257,7 @@ class GitHubCollector:
 _ADVICE = {
     301: "the repository was renamed or moved, give its new name",
     401: "the token in GITHUB_TOKEN is not accepted",
-    404: "check the number and the repository; a private one needs a GITHUB_TOKEN that can read it",
+    404: "check that it exists; a private repository needs a GITHUB_TOKEN that can read it",
 }
 
 
